@@ -1,24 +1,35 @@
 const PAGE = 40;
 const $ = id => document.getElementById(id);
 let seed = Math.random().toString(36).slice(2), ver = 0;
+// This tab's folder, relative to the top-level one ('' = top level, null = none open). Every request names it: the
+// server has no "current folder", so tabs on different folders never affect each other.
+let folder = null;
 // Keyed URL: it.k comes from the server (file mtime+size), so a URL only changes when the file does
-const url = (kind, it) => `/${kind}/${it.id}?k=${it.k}`;
+const url = (kind, it) => `/${kind}/${it.id}?k=${it.k}&folder=${encodeURIComponent(folder)}`;
 let offset = 0, total = 0, loading = false, done = false, gen = 0, listed = [];
 
 async function loadMore() {
-  if (loading || done) return;
+  if (loading || done || folder === null) return;
   loading = true;
   const g = gen;
-  const p = new URLSearchParams({ offset, limit: PAGE, sort: $('rand').checked ? 'random' : $('sort').value, seed, kind: $('kind').value, q: $('q').value });
-  let r;
+  const p = new URLSearchParams({ folder, offset, limit: PAGE, sort: $('rand').checked ? 'random' : $('sort').value, seed, kind: $('kind').value, q: $('q').value });
+  let res, r;
   try {
-    r = await (await fetch('/api/items?' + p)).json();
+    res = await fetch('/api/items?' + p);
+    r = await res.json();
   } catch (e) {
+    if (g !== gen) return;  // a newer listing owns `loading` now
     loading = false;
     setTimeout(loadMore, 1000);
     return;
   }
-  if (g !== gen) { loading = false; return; }
+  if (g !== gen) return;
+  if (!res.ok) {
+    done = true;
+    loading = false;
+    $('status').textContent = r.error === 'Invalid folder' ? 'Folder not found' : r.error || 'Request failed';
+    return;
+  }
   if (listed.length > 0 && r.ver !== ver) {
     // The folder changed under us: adopting the new ver would let the old, still-selected tiles act on
     // whatever the new list holds at their ids. Keep the old ver (so actions get the server's 409) and stop.
@@ -105,8 +116,64 @@ function setLocation(path, base) {
   $('folder').title = 'Change folder (' + name + ')';
 }
 let baseName = '';
-fetch('/api/info').then(r => r.json()).then(r => { baseName = r.base; setLocation(r.path, r.base); });
-$('rescan').onclick = async () => { await fetch('/api/rescan'); reset(); };
+let nav = 0;
+// Shows a folder in this tab. `scan` re-reads it from disk and makes it the default for tabs opened without a folder;
+// history is 'push', 'replace' or 'none' (Back/Forward). The latest call wins; nothing changes until the server answers.
+async function openFolder(path, { history: how, scan }) {
+  const n = ++nav;
+  let res, r;
+  try {
+    const arg = path === null ? '' : `?${scan ? 'path' : 'folder'}=${encodeURIComponent(path)}`;
+    res = await fetch((scan ? '/api/folder' : '/api/info') + arg, { cache: 'no-store' });
+    r = await res.json();
+  } catch (e) {
+    if (n !== nav) return;
+    if (scan) return toast('Network error');
+    setTimeout(() => { if (n === nav) openFolder(path, { history: how, scan }); }, 1000);  // page load or Back: keep trying
+    return;
+  }
+  if (n !== nav) return;
+  if (!res.ok) {
+    if (scan) return toast(r.error || 'Request failed');  // the tab stays where it was
+    folder = null;
+    setLocation(path, baseName);
+    closeOverlays();
+    reset();
+    total = 0;
+    $('count').textContent = '';
+    $('status').textContent = r.error === 'Invalid folder' ? 'Folder not found' : r.error || 'Request failed';
+    return;
+  }
+  folder = r.path;
+  if (r.base) baseName = r.base;
+  setLocation(folder, baseName);
+  const to = '/?folder=' + encodeURIComponent(folder);
+  if (how === 'push' && location.pathname + location.search !== to) history.pushState(null, '', to);
+  else if (how !== 'none') history.replaceState(null, '', to);
+  closeOverlays();
+  reset();
+}
+// Everything that belongs to the folder being left (reset() itself closes the lightbox and the selection)
+function closeOverlays() {
+  closeMv();
+  closeConfirm?.(false);
+  closeRename?.();
+  closeReport?.();
+}
+const urlFolder = () => new URLSearchParams(location.search).get('folder');
+addEventListener('popstate', () => openFolder(urlFolder(), { history: 'none', scan: false }));
+$('rescan').onclick = async () => {
+  const f = folder;
+  if (f === null) return;
+  let error;
+  try {
+    const res = await fetch('/api/rescan?folder=' + encodeURIComponent(f));
+    if (!res.ok) error = (await res.json()).error || 'Request failed';
+  } catch (e) { error = 'Network error'; }
+  if (folder !== f) return;
+  if (error) toast(error === 'Invalid folder' ? 'Folder not found' : error);
+  else reset();
+};
 
 let cur = -1;
 // Points the lightbox element of item `it` (if still current) at src: the /media URL or a blob URL of the prefetched file
@@ -175,11 +242,16 @@ function toast(msg, kind = 'error') {
 // Folder navigator overlay shared by "open folder" and "move to folder".
 // Tapping a folder that has subfolders goes into it; a folder without subfolders is chosen directly.
 // The "here" button chooses the folder being shown (including the top-level folder).
+let pick = 0;  // bumped when the navigator closes or moves on, so a late answer can't reopen it
 async function pickFolder(title, hereLabel, startPath, onPick) {
   async function show(path) {
+    const n = ++pick;
     let r;
-    try { r = await (await fetch('/api/folders' + (path === null ? '' : '?path=' + encodeURIComponent(path)))).json(); }
-    catch (e) { return toast('Could not load folders'); }
+    const p = new URLSearchParams({ folder: folder ?? '' });
+    if (path !== null) p.set('path', path);
+    try { r = await (await fetch('/api/folders?' + p)).json(); }
+    catch (e) { if (n === pick) toast('Could not load folders'); return; }
+    if (n !== pick) return;
     if (r.error) return toast(r.error);
     $('mvtitle').textContent = title;
     const crumbs = $('mvcrumbs');
@@ -212,31 +284,27 @@ async function pickFolder(title, hereLabel, startPath, onPick) {
   show(startPath);
 }
 
-$('folder').onclick = () => pickFolder('Open folder', 'Open', null, async path => {
-  const res = await (await fetch('/api/folder?path=' + encodeURIComponent(path))).json();
-  if (res.error) return toast(res.error);
-  closeMv();
-  setLocation(res.path, baseName);
-  reset();
-});
+$('folder').onclick = () => pickFolder('Open folder', 'Open', null, path => openFolder(path, { history: 'push', scan: true }));
 
 $('delbtn').onclick = async () => {
   const it = listed[cur];
   if (!it || !await confirmDelete([it])) return;
+  const g = gen;
   const r = await batch('delete', [it]);
-  if (r?.ok.length) { closeLb(); toast('Deleted 1 file', 'ok'); }
+  if (r?.ok.length) { if (g === gen) closeLb(); toast('Deleted 1 file', 'ok'); }
   else if (r?.failed.length) toast(r.failed[0].error);
 };
 
-function closeMv() { $('mv').classList.remove('open'); }
+function closeMv() { pick++; $('mv').classList.remove('open'); }
 $('mvclose').onclick = closeMv;
 $('mvbtn').onclick = () => {
   const it = listed[cur];
   if (!it) return;
   pickFolder('Move to folder', 'Move here', '', async dest => {
+    const g = gen;
     const r = await batch('move', [it], { dest });
     if (!r) return;
-    if (r.ok.length) { closeMv(); closeLb(); toast('Moved 1 file', 'ok'); }
+    if (r.ok.length) { if (g === gen) { closeMv(); closeLb(); } toast('Moved 1 file', 'ok'); }
     else if (r.failed.length) toast(r.failed[0].error);
   });
 };
@@ -299,4 +367,5 @@ $('cols').onclick = () => {
   savePrefs();
 };
 
-loadMore();
+// After select.js has run: opening a folder closes its sheets and clears its selection
+addEventListener('DOMContentLoaded', () => openFolder(urlFolder(), { history: 'replace', scan: false }));

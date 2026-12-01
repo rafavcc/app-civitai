@@ -23,7 +23,8 @@ The server listens on `0.0.0.0:8765` (constants at the top of `server.py`) and p
 - Multi-select: long-press a tile (touch) or Ctrl/⌘-click (desktop), then tap to add or remove tiles. Move, Delete or Back for the whole selection; one confirmation for deletes. See [Multi-select](#multi-select)
 - Search, kind filter, sort, random order, auto-scroll; your choices are remembered per device
 - Folder navigator: breadcrumbs, subfolder counts, tap a folder to go into it, "Open here" for the folder shown, tap `MEGA` to go back to the top. Only the folder's own files are shown (not its subfolders'). Move uses the same navigator, so any folder under the top-level folder is a valid destination
-- The last folder is remembered across restarts
+- Each tab or device has its own folder, kept in the URL; see [Folders and tabs](#folders-and-tabs)
+- The last folder opened is remembered across restarts
 - Share button in the lightbox; see [Share](#share)
 - Dark theme, iOS meta tags, safe-area padding for the notch / Dynamic Island
 
@@ -100,8 +101,24 @@ Getting HTTPS uses Tailscale Serve. These steps are manual and done once; the ap
 
 The server accepts POSTs whose `Origin` matches `Host` or `X-Forwarded-Host` (whichever the proxy keeps or sets), so Move, Delete and Rename should work over the HTTPS address; any other origin is still refused with 403. If Move, Delete or Rename show "Forbidden origin" on the https address, report it: the proxy rewrote `Host` without setting `X-Forwarded-Host`.
 
+## Folders and tabs
+Each tab keeps its folder in the address (`/?folder=A/sub`), so tabs and devices can show different folders. Reload, bookmarks, Duplicate tab and Back/Forward keep it.
+
+```mermaid
+flowchart LR
+    T1["Tab 1: /?folder=A"] -->|folder=A| S["server.py"]
+    T2["Tab 2: /?folder=B"] -->|folder=B| S
+    S --> LA["Listing A: files, ver"]
+    S --> LB["Listing B: files, ver"]
+    S -.->|only for plain /| ST["state.json: last folder opened"]
+```
+
+- Two tabs can show the same folder. Opening or rescanning it interrupts the other tab (`Folder changed — reload to continue`) only if files really changed on disk.
+- Reload and Back/Forward do not re-read the disk. Use Rescan, or open the folder again, to see files added or moved in since.
+- If the folder in the address no longer exists, the page says `Folder not found`; pick another one.
+
 ## Remembered folder
-The folder you were in is saved in `state.json` and restored on restart, as long as it is still inside `FOLDER`.
+The last folder opened with the navigator, in any tab, is saved in `state.json`. A plain `/` address opens it, also after a restart, as long as it is still inside `FOLDER`. On iPhone, an icon added to the Home Screen from `/?folder=A` may always open A; add it from plain `/` to resume the last folder.
 
 ## Tests
 ```

@@ -8,12 +8,14 @@ Show local images/videos as tiles like civitai.com, loading more on scroll. Main
   - GET `/` UI; `/static/*`; `/api/items?offset&limit&sort&seed&kind&q` (sort: newest|oldest|name|size|random); `/media/<id>` (Range support, traversal check); `/thumb/<id>` (ffmpeg JPEG, falls back to the original image); `/preview/<id>` (video only, 6 s silent 480 px H.264 clip, falls back to the original video; 404 for non-videos)
   - Caches live in `~/.cache/civit-rv/{thumbs,previews}` (`XDG_CACHE_HOME` honoured), outside the media folder. File mtime = last use (touched on serve, at most daily); swept at startup and every 24 h for files unused 30 days. Old project `.cache/thumbs` is unused. Failed thumbs/clips are remembered in memory (`FAILED`) so ffmpeg is not retried; `/api/items` items carry `k`
   - `k=<mtime ms>-<size>` on `/media`, `/thumb`, `/preview`: when it matches the file, the response is `Cache-Control: public, max-age=31536000, immutable`; a `k` that does not match the file now at that id (ids are list positions and change on rescan) gets 404 `Cache-Control: no-store` and no file bytes. Without `k`, and for fallbacks to originals, the response is `no-cache`. All files send `Last-Modified`; `If-Modified-Since` (without `Range`) gets 304. css/js are `no-cache`, png/svg/ico `max-age=3600`
-  - GET `/api/info`, `/api/rescan`, `/api/folders?path=` (subfolders of `path` + breadcrumbs + counts; default = parent of current), `/api/folder?path=` (open a folder)
-  - POST `/api/move` JSON `{ids, dest, ver}` (dest = any folder path under the top-level folder) and `/api/delete` JSON `{ids, ver}`. Both return 200 `{results: [{id, ok, error?}]}` (one entry per id); 409 if `ver` is not the current scan version (nothing touched); 400 for a bad `dest`, empty/non-list `ids` or missing `ver`; 415 unless `Content-Type` is `application/json`; 403 if an `Origin` header is present and does not match `Host` (CSRF guard). Symlinked files are refused per file (`Symlinks are not supported`). Delete is permanent (`os.unlink` plus the cached thumbnail and clip); the old `?id=` form is gone
+  - Every listing request names its folder: `folder=` (query) on `/api/items`, `/api/rescan`, `/api/report`, `/media`, `/thumb`, `/preview`; `folder` (body) on move, delete, rename. 400 `folder is required` / `Invalid folder`; never a default, since a shared current folder let tabs act on each other's files. Exceptions: `/api/info` without it returns `LAST`; `/api/folders` treats a missing/deleted one as BASE
+  - GET `/api/info`, `/api/rescan`, `/api/folders?path=` (subfolders of `path` + breadcrumbs + counts; default = parent of `folder`), `/api/folder?path=` (open a folder)
+  - POST `/api/move` JSON `{ids, dest, ver}` (dest = any folder path under the top-level folder) and `/api/delete` JSON `{ids, ver}`. Both return 200 `{results: [{id, ok, error?}]}` (one entry per id); 409 if `ver` is not that folder's current version (nothing touched); 400 for a bad `dest`, empty/non-list `ids` or missing `ver`; 415 unless `Content-Type` is `application/json`; 403 if an `Origin` header is present and does not match `Host` (CSRF guard). Symlinked files are refused per file (`Symlinks are not supported`). Delete is permanent (`os.unlink` plus the cached thumbnail and clip); the old `?id=` form is gone
   - POST `/api/rename` JSON `{id, ver, name}` (`name` = stem, extension kept). 200 `{ok, id, name, path}` (same name = no-op 200); 409 `Folder changed — reload to continue` on stale `ver`; 404 `File not found`; 400 for non-int `id`/`ver` or non-string `name` (`id and ver must be integers and name a string`), `Symlinks are not supported`, `Name can't be empty`, `Name can't contain / \ : * ? " < > |`, `Name can't start with a dot`, `Name is too long` (over 255 bytes), `A file named X already exists` (case-insensitive, own case-only change allowed), `Could not rename file: ...`. Same 415/403 guards as move/delete. Cached thumb and clip are renamed along with the file
   - GET `/api/report` (`Cache-Control: no-cache`): `thumbs` and `previews` = `{files, bytes, oldest_use}` (`null` if the folder is missing; `oldest_use` = epoch seconds); `legacy_thumbs` same shape for the old `.cache/thumbs`; `failed` = `{thumb, preview}` counts this process; `folder` = `{images, videos, bytes, videos_without_clip}` for the current folder; `max_age_days` (30). The page adds its own load/bytes/cache-hit stats from browser timing
-  - `BASE` = top-level folder from the CLI (never left); `ROOT` = folder currently shown. Paths from the client are `/`-separated, relative to BASE, validated by `resolve_rel` (no hidden parts, no `..`, no symlink escape)
-  - Current folder persisted in `state.json`, restored on restart if still inside BASE
+  - `BASE` = top-level folder from the CLI (never left); `LAST` = folder last opened with the picker (only the default for a plain `/`). `LISTINGS` = one `Listing` (root, items, ver) per folder, created on first use and never evicted. A scan that finds changes replaces the `Listing`; an unchanged one keeps it, with its ids and `ver`. `SCAN_VERSION` is the process-wide counter behind every `ver`. Only `LATEST` (the last scanned) is warmed. Paths from the client are `/`-separated, relative to BASE, validated by `resolve_rel` (no hidden parts, no `..`, no symlink escape)
+  - `LAST` persisted in `state.json`, restored on restart if still inside BASE
+- Page: `folder` in `app.js` is the tab's folder, mirrored in `/?folder=`; `openFolder()` is the only place that changes it. Late answers are dropped with `gen` (listing), `nav` (folder) and `pick` (navigator).
 - `static/index.html` + `style.css` + `app.js` + `select.js`: the UI (`select.js` = multi-select, batch calls, delete confirmation sheet; loaded after `app.js`). css/js are served uncached; images/icons are cached. Sort/filter/random/speed live in `localStorage`.
 - `tests/test_server.py`: stdlib unittest (`python3 -m unittest discover -s tests`).
 
@@ -29,15 +31,15 @@ sequenceDiagram
     participant UI as Page (select.js)
     participant S as server.py
     participant FS as Disk
-    UI->>S: POST /api/move {ids, dest, ver} or /api/delete {ids, ver}
+    UI->>S: POST /api/move {folder, ids, dest, ver} or /api/delete {folder, ids, ver}
     S->>S: validate body (400 if bad)
     S->>S: take LOCK
-    alt ver differs from SCAN_VERSION
+    alt ver differs from the folder's listing
         S-->>UI: 409 Folder changed, reload to continue
         UI->>UI: toast, selection kept
     else ver matches
         loop each id
-            S->>S: check id, not moved, still a file in ROOT
+            S->>S: check id, not moved, still a file in the folder
             S->>FS: move (rename on clash) or unlink plus thumb cleanup
         end
         S-->>UI: 200 results, one entry per id
@@ -66,7 +68,7 @@ flowchart LR
 ```
 
 ## Known limitations / ideas
-- Item ids are indexes into the scan list, so they still shift after Rescan/folder change. The `ver` guard stops a stale page from acting on the wrong file (409, nothing touched), but the user must reload to continue. `SCAN_VERSION` starts at a per-process-unique value (so a restart never reuses a `ver`), `ROOT`/`ITEMS`/`SCAN_VERSION` change together under `LOCK`, and the client stops loading more pages (red toast) when a page reports a different `ver`, so old selected tiles keep the old `ver`. Idea: key items by path hash.
+- Item ids are indexes into the scan list, so they still shift after Rescan/folder change. The `ver` guard stops a stale page from acting on the wrong file (409, nothing touched), but the user must reload to continue. `SCAN_VERSION` starts at a per-process-unique value (so a restart never reuses a `ver`), a folder's root, items and `ver` live in one `Listing` that is replaced as a whole, and the client stops loading more pages (red toast) when a page reports a different `ver`, so old selected tiles keep the old `ver`. Idea: key items by path hash.
 - Delete is permanent, no undo.
 - Selection is not kept across a new listing (folder change, search, filter, sort, Rescan).
 - No authentication: anyone on the LAN can view, move and delete (a token feature was built and removed on request).

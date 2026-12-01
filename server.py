@@ -44,11 +44,12 @@ THUMB_WIDTH = 512
 CACHED_STATIC_EXT = {".png", ".svg", ".ico"}  # css/js stay uncached so edits show up right away
 
 BASE: Path = Path(".")  # fixed top-level folder; nothing outside it is ever served or touched
-ROOT: Path = Path(".")  # folder currently shown (BASE or a subfolder); only its own files are listed
-ITEMS: list[dict] = []
+LAST: Path = Path(".")  # folder last opened with the picker in any tab: only the default for a page without ?folder=
 LOCK = threading.Lock()
+SCAN_LOCK = threading.Lock()  # first scan of a folder; held during disk reads, so never take it under LOCK
 # Unique per process (microseconds since the epoch, exact as a JS number): a page left open across a
-# restart must never hold a `ver` that matches the new process's list
+# restart must never hold a `ver` that matches the new process's list. Shared by all folders, so no two
+# listings ever have the same `ver`
 SCAN_VERSION = time.time_ns() // 1000
 FFMPEG = shutil.which("ffmpeg")
 THUMB_SLOTS = threading.Semaphore(4)  # bound concurrent ffmpeg processes
@@ -60,6 +61,19 @@ FETCH_WAIT = 10  # seconds a request waits for an online-only file before answer
 _FETCHING: dict[str, threading.Event] = {}  # source path -> Event set when its background read ends
 _FETCH_LOCK = threading.Lock()
 log = logging.getLogger("gallery")
+
+
+class Listing:
+    """The scanned files of one folder. Item ids are positions in `items`, valid only for this `ver`.
+    A scan that finds changes replaces the whole object, so a request that holds one always sees a matching set."""
+
+    def __init__(self, root, items, ver):
+        self.root, self.items, self.ver = root, items, ver
+        self.warming = False  # a warm() thread is working on it; guarded by LOCK
+
+
+LISTINGS: dict[Path, Listing] = {}  # folder -> its current listing; guarded by LOCK
+LATEST: Listing | None = None  # most recently scanned: the only one warmed, so many tabs don't multiply ffmpeg work
 LINK_UNSUPPORTED = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK}
 
 
@@ -79,33 +93,36 @@ def save_state(**updates):
         log.warning("Could not write %s", STATE_FILE)
 
 
-def get_item(idx):
+def is_current(listing):
+    return LISTINGS.get(listing.root) is listing
+
+
+def get_item(listing, idx):
     # Negative indexes would silently wrap around to the end of the list
-    with LOCK:
-        return ITEMS[idx] if 0 <= idx < len(ITEMS) else None
+    return listing.items[idx] if 0 <= idx < len(listing.items) else None
 
 
 def file_key(item):
     return f"{int(item['mtime'] * 1000)}-{item['size']}"
 
 
-def cache_key(item):
-    return hashlib.sha1(f"{ROOT}|{item['path']}|{item['mtime']}|{item['size']}".encode()).hexdigest()
+def cache_key(root, item):
+    return hashlib.sha1(f"{root}|{item['path']}|{item['mtime']}|{item['size']}".encode()).hexdigest()
 
 
-def thumb_path(item):
-    key = cache_key(item)
+def thumb_path(root, item):
+    key = cache_key(root, item)
     return CACHE_DIR / key[:2] / f"{key}.jpg"
 
 
-def preview_path(item):
-    key = cache_key(item)
+def preview_path(root, item):
+    key = cache_key(root, item)
     return PREVIEW_DIR / key[:2] / f"{key}.mp4"
 
 
-def drop_thumb(item):
+def drop_thumb(root, item):
     # A deleted file's cached thumbnail and preview would otherwise linger until swept
-    for p in (thumb_path(item), preview_path(item)):
+    for p in (thumb_path(root, item), preview_path(root, item)):
         try:
             p.unlink(missing_ok=True)
         except OSError:
@@ -206,7 +223,7 @@ def _read_fully(path):
             pass
 
 
-def _fetch_worker(path, key, event, root, version):
+def _fetch_worker(path, key, event, listing):
     try:
         with FETCH_SLOTS:
             _read_fully(path)
@@ -220,28 +237,26 @@ def _fetch_worker(path, key, event, root, version):
             _FETCHING.pop(key, None)
     if ok:
         try:
-            with LOCK:  # same pattern as warm(): only act if the folder is still the one fetch() saw
-                items = list(ITEMS) if SCAN_VERSION == version else []
+            with LOCK:  # same pattern as warm(): only act if the folder's listing is still the one fetch() saw
+                items = list(listing.items) if is_current(listing) else []
             for item in items:
-                if not item.get("moved") and str(root / item["path"]) == key:
-                    if SCAN_VERSION == version:
-                        make_thumb(item)
+                if not item.get("moved") and str(listing.root / item["path"]) == key:
+                    if is_current(listing):
+                        make_thumb(listing.root, item)
                     break
         except Exception:
             log.exception("Thumbnail after download failed for %s", path)
 
 
-def fetch(path):
+def fetch(path, listing):
     """Starts (once per path) a background read of an online-only file; returns an Event set when it ends."""
     key = str(path)
-    with LOCK:
-        root, version = ROOT, SCAN_VERSION
     with _FETCH_LOCK:
         event = _FETCHING.get(key)
         if event is None:
             event = _FETCHING[key] = threading.Event()
             try:
-                threading.Thread(target=_fetch_worker, args=(path, key, event, root, version), daemon=True).start()
+                threading.Thread(target=_fetch_worker, args=(path, key, event, listing), daemon=True).start()
             except BaseException:
                 del _FETCHING[key]
                 event.set()
@@ -249,17 +264,17 @@ def fetch(path):
     return event
 
 
-def make_thumb(item):
+def make_thumb(root, item):
     """Returns the cached thumbnail path (creating it with ffmpeg if needed), or None on failure."""
     if not FFMPEG:
         return None
-    out = thumb_path(item)
+    out = thumb_path(root, item)
     if out.is_file():
         return out
-    fail_key = f"thumb:{cache_key(item)}"
+    fail_key = f"thumb:{cache_key(root, item)}"
     if fail_key in FAILED:
         return None
-    src = ROOT / item["path"]
+    src = root / item["path"]
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f"{out.name}.{threading.get_ident()}.tmp.jpg")
     cmd = [FFMPEG, "-v", "error", "-y"]
@@ -288,18 +303,18 @@ def make_thumb(item):
             tmp.unlink(missing_ok=True)
 
 
-def make_preview(item, wait=True):
+def make_preview(root, item, wait=True):
     """Returns the cached 6 s silent preview clip path (encoding it if needed), or None on failure.
     With wait=False it gives up (None) instead of queueing when both encode slots are busy."""
     if not FFMPEG:
         return None
-    out = preview_path(item)
+    out = preview_path(root, item)
     if out.is_file():
         return out
-    fail_key = f"preview:{cache_key(item)}"
+    fail_key = f"preview:{cache_key(root, item)}"
     if fail_key in FAILED:
         return None
-    src = ROOT / item["path"]
+    src = root / item["path"]
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f"{out.name}.{threading.get_ident()}.tmp.mp4")
     cmd = [FFMPEG, "-v", "error", "-y", "-ss", "0.1", "-i", str(src), "-t", "6", "-an",
@@ -330,23 +345,26 @@ def make_preview(item, wait=True):
         PREVIEW_SLOTS.release()
 
 
-def warm(version):
-    """Pre-generates thumbnails and clips for the current items, newest first, until the folder changes."""
-    with LOCK:
-        items = list(ITEMS)
-    for item in items:
-        if SCAN_VERSION != version:
-            return
+def warm(listing):
+    """Pre-generates thumbnails and clips for a listing, newest first, until it or the latest folder changes."""
+    root = listing.root
+    for item in list(listing.items):
+        with LOCK:  # decided together with scan(), which skips starting a thread while `warming` is set
+            if LATEST is not listing or not is_current(listing):
+                listing.warming = False
+                return
         if item.get("moved"):
             continue
-        if is_online_only(ROOT / item["path"]):  # never start a download from the warm-up
+        if is_online_only(root / item["path"]):  # never start a download from the warm-up
             continue
         try:
-            make_thumb(item)
-            if item["kind"] == "video" and SCAN_VERSION == version:
-                make_preview(item, wait=False)  # never queue ahead of on-demand clip requests
+            make_thumb(root, item)
+            if item["kind"] == "video" and LATEST is listing and is_current(listing):
+                make_preview(root, item, wait=False)  # never queue ahead of on-demand clip requests
         except Exception:
             log.exception("Warm-up failed for %s", item.get("path"))
+    with LOCK:
+        listing.warming = False
 
 
 def kind_of(name):
@@ -369,10 +387,14 @@ def rel_of(p):
     return "" if p == BASE else p.relative_to(BASE).as_posix()
 
 
-def scan(root=None):
-    """Indexes `root` (default: the current folder) and swaps ROOT, ITEMS and SCAN_VERSION together under LOCK."""
-    global ROOT, SCAN_VERSION
-    root = ROOT if root is None else root
+def count_items(listing):
+    return sum(not i.get("moved") for i in listing.items)
+
+
+def scan(root):
+    """Indexes `root` and returns its listing: the existing one (same ids and ver, so other tabs showing the folder
+    are not interrupted) if nothing changed on disk, else a new one that replaces it."""
+    global SCAN_VERSION, LATEST
     items = []
     with os.scandir(root) as it:
         for e in it:
@@ -394,14 +416,32 @@ def scan(root=None):
             })
     items.sort(key=lambda i: i["mtime"], reverse=True)
     with LOCK:
-        ROOT = root
-        ITEMS[:] = items
-        SCAN_VERSION += 1
-        version = SCAN_VERSION
+        listing = LISTINGS.get(root)
+        state = lambda its: {i["path"]: (i["mtime"], i["size"]) for i in its if not i.get("moved")}
+        if listing is None or state(listing.items) != state(items):
+            SCAN_VERSION += 1
+            listing = LISTINGS[root] = Listing(root, items, SCAN_VERSION)
+        LATEST = listing
+        start_warm = WARM and FFMPEG and not listing.warming
+        if start_warm:
+            listing.warming = True
     log.info("Scanned %s: %d files", root, len(items))
-    if WARM and FFMPEG:
-        threading.Thread(target=warm, args=(version,), daemon=True).start()
-    return len(items)
+    if start_warm:
+        threading.Thread(target=warm, args=(listing,), daemon=True).start()
+    return listing
+
+
+def get_listing(root):
+    """The folder's current listing, scanning it on first use. Concurrent first requests share one scan."""
+    with LOCK:
+        listing = LISTINGS.get(root)
+    if listing is None:
+        with SCAN_LOCK:
+            with LOCK:
+                listing = LISTINGS.get(root)
+            if listing is None:
+                listing = scan(root)
+    return listing
 
 
 class HttpError(Exception):
@@ -418,6 +458,23 @@ def origin_allowed(headers):
         return True
     netloc = urlparse(origin).netloc
     return bool(netloc) and netloc in (headers.get("Host", ""), headers.get("X-Forwarded-Host", ""))
+
+
+def resolve_folder(rel):
+    """The folder a request names. Deliberately no default: falling back to a shared "current folder" would let one
+    tab act on another tab's folder."""
+    if rel is None:
+        raise HttpError(400, "folder is required")
+    if not isinstance(rel, str):
+        raise HttpError(400, "Invalid folder")
+    root = resolve_rel(rel)
+    if root is None:
+        raise HttpError(400, "Invalid folder")
+    return root
+
+
+def query_folder(q):
+    return resolve_folder(q.get("folder", [None])[0])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -456,15 +513,15 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/favicon.ico":
                 return self.send_file(STATIC_DIR / "favicon-32x32.png", cache=True)
             if url.path == "/api/info":
-                return self.send_json({"folder": str(ROOT), "path": rel_of(ROOT), "base": BASE.name})
+                return self.api_info(q)
             if url.path == "/api/folder":
                 return self.switch_folder(q.get("path", [""])[0])
             if url.path == "/api/folders":
-                return self.list_folders(q.get("path", [None])[0])
+                return self.list_folders(q.get("path", [None])[0], q.get("folder", [""])[0])
             if url.path == "/api/rescan":
-                return self.send_json({"count": scan()})
+                return self.send_json({"count": count_items(scan(query_folder(q)))})
             if url.path == "/api/report":
-                return self.api_report()
+                return self.api_report(q)
             if url.path.startswith("/media/"):
                 return self.media(int(url.path[7:]), q)
             if url.path.startswith("/thumb/"):
@@ -473,6 +530,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.preview(int(url.path[9:]), q)
         except (BrokenPipeError, ConnectionResetError):
             return
+        except HttpError as e:
+            return self.send_json({"error": e.message}, e.status)
         except ValueError:  # non-numeric ids and similar malformed input
             return self.send_json({"error": "bad request"}, 400)
         except Exception:
@@ -500,10 +559,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "bad request"}, 400)
         self.send_json({"error": "not found"}, 404)
 
-    def list_folders(self, rel):
-        """Subfolders of `rel` (default: the current folder's parent) with breadcrumbs, for the folder navigator."""
+    def api_info(self, q):
+        """Canonical path of `folder`; without it, of the last opened folder. Neither scans nor changes anything."""
+        root = query_folder(q) if "folder" in q else LAST if LAST.is_dir() else BASE
+        self.send_json({"folder": str(root), "path": rel_of(root), "base": BASE.name})
+
+    def list_folders(self, rel, current):
+        """Subfolders of `rel` (default: the parent of `current`) with breadcrumbs, for the folder navigator.
+        A missing or deleted `current` counts as BASE, so the navigator always opens."""
+        current = resolve_rel(current) or BASE
         if rel is None:
-            rel = rel_of(ROOT.parent) if ROOT != BASE else ""
+            rel = rel_of(current.parent) if current != BASE else ""
         d = resolve_rel(rel)
         if d is None:
             return self.send_json({"error": "Invalid folder"}, 400)
@@ -531,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
         for part in base_rel.split("/") if base_rel else []:
             acc = f"{acc}/{part}".lstrip("/")
             crumbs.append({"name": part, "path": acc})
-        self.send_json({"path": base_rel, "crumbs": crumbs, "folders": folders, "current": rel_of(ROOT)})
+        self.send_json({"path": base_rel, "crumbs": crumbs, "folders": folders, "current": rel_of(current)})
 
     def read_json_body(self):
         # Always consume the body before replying so a keep-alive connection stays in sync
@@ -559,30 +625,32 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def batch(self, body, dest_dir, one):
-        """Runs one(item, src) for each id under LOCK; replies with per-id results or 409 on a stale scan."""
+        """Runs one(root, item, src) for each id under LOCK; replies with per-id results or 409 on a stale scan."""
         ids = parse_ids(body)
+        root = resolve_folder(body.get("folder"))
         with LOCK:
-            if body["ver"] != SCAN_VERSION:
+            listing = LISTINGS.get(root)
+            if listing is None or body["ver"] != listing.ver:
                 return self.send_json({"error": "Folder changed — reload to continue"}, 409)
             results = []
             for idx in ids:
                 r = {"id": idx, "ok": False}
-                item = ITEMS[idx] if 0 <= idx < len(ITEMS) else None
+                item = get_item(listing, idx)
                 try:
                     if item is None:
                         r["error"] = "File not found"
                     elif item.get("moved"):
                         r["error"] = "Already moved"
-                    elif (ROOT / item["path"]).is_symlink():
+                    elif (root / item["path"]).is_symlink():
                         r["error"] = "Symlinks are not supported"  # resolving would act on the link's target
                     else:
-                        src = (ROOT / item["path"]).resolve()
-                        if ROOT not in src.parents or not src.is_file():
+                        src = (root / item["path"]).resolve()
+                        if root not in src.parents or not src.is_file():
                             r["error"] = "File not found"
                         elif dest_dir is not None and src.parent == dest_dir:
                             r["error"] = "File is already in that folder"
                         else:
-                            one(item, src)
+                            one(root, item, src)
                             item["moved"] = True
                             r = {"id": idx, "ok": True}
                 except OSError as e:
@@ -602,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
         if dest_dir is None:
             return self.send_json({"error": "Invalid destination folder"}, 400)
 
-        def one(item, src):
+        def one(root, item, src):
             target = dest_dir / src.name
             n = 1
             while target.exists():
@@ -614,9 +682,9 @@ class Handler(BaseHTTPRequestHandler):
         self.batch(body, dest_dir, one)
 
     def delete_items(self, body):
-        def one(item, src):
+        def one(root, item, src):
             os.unlink(src)
-            drop_thumb(item)
+            drop_thumb(root, item)
             log.info("Deleted %s", src)
 
         self.batch(body, None, one)
@@ -625,17 +693,19 @@ class Handler(BaseHTTPRequestHandler):
         idx, ver, stem = body.get("id"), body.get("ver"), body.get("name")
         if any(not isinstance(v, int) or isinstance(v, bool) for v in (idx, ver)) or not isinstance(stem, str):
             raise HttpError(400, "id and ver must be integers and name a string")
+        root = resolve_folder(body.get("folder"))
         with LOCK:
-            if ver != SCAN_VERSION:
+            listing = LISTINGS.get(root)
+            if listing is None or ver != listing.ver:
                 return self.send_json({"error": "Folder changed — reload to continue"}, 409)
-            item = ITEMS[idx] if 0 <= idx < len(ITEMS) else None
+            item = get_item(listing, idx)
             if item is None or item.get("moved"):
                 return self.send_json({"error": "File not found"}, 404)
-            link = ROOT / item["path"]
+            link = root / item["path"]
             if link.is_symlink():
                 return self.send_json({"error": "Symlinks are not supported"}, 400)
             src = link.resolve()
-            if ROOT not in src.parents or not src.is_file():
+            if root not in src.parents or not src.is_file():
                 return self.send_json({"error": "File not found"}, 404)
             new_name = validate_name(stem, Path(item["name"]).suffix)
             if new_name == item["name"]:
@@ -645,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
                     if entry.name != item["name"] and entry.name.casefold() == new_name.casefold():
                         raise HttpError(400, f"A file named {new_name} already exists")
             target = src.parent / new_name
-            old_cache = (thumb_path(item), preview_path(item))
+            old_cache = (thumb_path(root, item), preview_path(root, item))
             exists = HttpError(400, f"A file named {new_name} already exists")
             try:
                 if new_name.casefold() == item["name"].casefold():
@@ -675,8 +745,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(400, f"Could not rename file: {e.strerror or e}")
             old_path = item["path"]
             item["name"] = new_name
-            item["path"] = target.relative_to(ROOT).as_posix()
-            for old, new in zip(old_cache, (thumb_path(item), preview_path(item))):
+            item["path"] = target.relative_to(root).as_posix()
+            for old, new in zip(old_cache, (thumb_path(root, item), preview_path(root, item))):
                 try:
                     new.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(old, new)
@@ -687,10 +757,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(result)
 
     def set_folder(self, path):
+        global LAST
         new = Path(path)
-        count = scan(new)  # swaps ROOT/ITEMS/SCAN_VERSION atomically once the walk is done
+        count = count_items(scan(new))
+        LAST = new
         save_state(folder=str(new))
-        log.info("Folder changed to %s", new)
+        log.info("Folder opened: %s", new)
         self.send_json({"folder": str(new), "path": rel_of(new), "count": count})
 
     def switch_folder(self, rel):
@@ -699,9 +771,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "Invalid folder"}, 400)
         self.set_folder(new)
 
-    def api_report(self):
+    def api_report(self, q):
+        listing = get_listing(query_folder(q))
+        root = listing.root
         with LOCK:
-            items = [it for it in ITEMS if not it.get("moved")]
+            items = [it for it in listing.items if not it.get("moved")]
         videos = [it for it in items if it["kind"] == "video"]
         body = json.dumps({
             "thumbs": cache_stats(CACHE_DIR),
@@ -712,7 +786,7 @@ class Handler(BaseHTTPRequestHandler):
                 "images": len(items) - len(videos),
                 "videos": len(videos),
                 "bytes": sum(it["size"] for it in items),
-                "videos_without_clip": sum(1 for it in videos if not preview_path(it).exists()),
+                "videos_without_clip": sum(1 for it in videos if not preview_path(root, it).exists()),
             },
             "max_age_days": CACHE_MAX_AGE // 86400,
         }).encode()
@@ -729,9 +803,9 @@ class Handler(BaseHTTPRequestHandler):
         sort = q.get("sort", ["random"])[0]
         kind = q.get("kind", ["all"])[0]
         search = q.get("q", [""])[0].lower().strip()
+        listing = get_listing(query_folder(q))
         with LOCK:
-            indexed = [t for t in enumerate(ITEMS) if not t[1].get("moved")]
-            ver = SCAN_VERSION  # same snapshot as ITEMS
+            indexed = [t for t in enumerate(listing.items) if not t[1].get("moved")]
         if kind in ("image", "video"):
             indexed = [t for t in indexed if t[1]["kind"] == kind]
         if search:
@@ -748,7 +822,7 @@ class Handler(BaseHTTPRequestHandler):
         page = indexed[offset:offset + limit]
         self.send_json({
             "total": len(indexed),
-            "ver": ver,
+            "ver": listing.ver,
             "items": [{"id": i, **it, "k": file_key(it)} for i, it in page],
         })
 
@@ -761,38 +835,40 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def media(self, idx, q):
-        item = get_item(idx)
+        listing = get_listing(query_folder(q))
+        root, item = listing.root, get_item(listing, idx)
         if item is None or item.get("moved"):
             return self.send_json({"error": "not found"}, 404)
-        full = (ROOT / item["path"]).resolve()
-        if ROOT not in full.parents:
+        full = (root / item["path"]).resolve()
+        if root not in full.parents:
             return self.send_json({"error": "forbidden"}, 403)
         if self.stale_key(item, q):
             return
         self.send_file(full, immutable="k" in q)
 
-    def still_downloading(self, full):
+    def still_downloading(self, full, listing):
         """For an online-only file: starts its download and waits up to FETCH_WAIT. If it is not there yet,
         answers 503 (the download keeps going) and returns True."""
         # a finished fetch is not enough: it may have failed or the file been evicted again
-        if is_online_only(full) and not (fetch(full).wait(FETCH_WAIT) and not is_online_only(full)):
+        if is_online_only(full) and not (fetch(full, listing).wait(FETCH_WAIT) and not is_online_only(full)):
             self.send_json({"error": "downloading"}, 503, no_store=True, headers={"Retry-After": "10"})
             return True
         return False
 
     def thumb(self, idx, q):
-        item = get_item(idx)
+        listing = get_listing(query_folder(q))
+        root, item = listing.root, get_item(listing, idx)
         if item is None or item.get("moved"):
             return self.send_json({"error": "not found"}, 404)
-        full = (ROOT / item["path"]).resolve()
-        if ROOT not in full.parents:
+        full = (root / item["path"]).resolve()
+        if root not in full.parents:
             return self.send_json({"error": "forbidden"}, 403)
         if self.stale_key(item, q):
             return
         keyed = "k" in q
-        if not thumb_path(item).is_file() and self.still_downloading(full):
+        if not thumb_path(root, item).is_file() and self.still_downloading(full, listing):
             return
-        t = make_thumb(item)
+        t = make_thumb(root, item)
         if t:
             touch_used(t)
             return self.send_file(t, immutable=keyed)
@@ -801,18 +877,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "no thumbnail"}, 404)
 
     def preview(self, idx, q):
-        item = get_item(idx)
+        listing = get_listing(query_folder(q))
+        root, item = listing.root, get_item(listing, idx)
         if item is None or item.get("moved") or item["kind"] != "video":
             return self.send_json({"error": "not found"}, 404)
-        full = (ROOT / item["path"]).resolve()
-        if ROOT not in full.parents:
+        full = (root / item["path"]).resolve()
+        if root not in full.parents:
             return self.send_json({"error": "forbidden"}, 403)
         if self.stale_key(item, q):
             return
         keyed = "k" in q
-        if not preview_path(item).is_file() and self.still_downloading(full):
+        if not preview_path(root, item).is_file() and self.still_downloading(full, listing):
             return
-        clip = make_preview(item)
+        clip = make_preview(root, item)
         if clip:
             touch_used(clip)
             return self.send_file(clip, immutable=keyed)
@@ -914,25 +991,25 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global BASE, ROOT
+    global BASE, LAST
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser()
     ap.add_argument("folder", help="top-level folder; you can open it and any subfolder, nothing outside it")
     args = ap.parse_args()
-    BASE = ROOT = Path(args.folder).expanduser().resolve()
+    BASE = LAST = Path(args.folder).expanduser().resolve()
     if not BASE.is_dir():
         raise SystemExit(f"Not a folder: {BASE}")
     saved = load_state().get("folder")
     if saved:
         saved = Path(saved).resolve()
         if saved.is_dir() and (saved == BASE or BASE in saved.parents):
-            ROOT = saved
-            log.info("Resuming in %s", ROOT)
-    save_state(folder=str(ROOT))
+            LAST = saved
+            log.info("Resuming in %s", LAST)
+    save_state(folder=str(LAST))
     if not FFMPEG:
         log.warning("ffmpeg not found: tiles will load full-size originals and videos will have no posters")
     t = time.perf_counter()
-    n = scan()
+    n = count_items(scan(LAST))
     log.info("Indexed %d files in %.1fs", n, time.perf_counter() - t)
     log.info("Cache sweep removed %d stale files", sweep_cache())
     threading.Thread(target=sweep_loop, daemon=True).start()
