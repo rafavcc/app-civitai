@@ -1,16 +1,17 @@
 // Shared helpers for batch actions (move/delete) and the delete confirmation sheet.
-// Classic script loaded after app.js; uses its globals (listed, ver, dropItem, toast) at call time.
+// Classic script loaded after app.js; uses its globals (folder, listed, gen, ver, dropItem, toast) at call time.
 function plural(n, one = 'file', many = 'files') {
   return `${n} ${n === 1 ? one : many}`;
 }
 
 async function batch(action, items, extra = {}) {
+  const g = gen;
   let res, data;
   try {
     res = await fetch('/api/' + action, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: items.map(i => i.id), ver, ...extra }),
+      body: JSON.stringify({ folder, ids: items.map(i => i.id), ver, ...extra }),
     });
     data = await res.json();
   } catch (e) {
@@ -24,7 +25,7 @@ async function batch(action, items, extra = {}) {
   for (const r of data.results) {
     const item = byId.get(r.id);
     if (!item) continue;
-    if (r.ok) { dropItem(item); ok.push(item); }
+    if (r.ok) { if (g === gen) dropItem(item); ok.push(item); }  // else the grid shows another listing by now
     else failed.push({ item, error: r.error });
   }
   return { ok, failed };
@@ -107,7 +108,7 @@ function openRename(it) {
       res = await fetch('/api/rename', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: it.id, ver, name: input.value }),
+        body: JSON.stringify({ folder, id: it.id, ver, name: input.value }),
       });
       data = await res.json();
     } catch (e) {
@@ -263,7 +264,7 @@ function openReport() {
   box.addEventListener('click', onScrim);
   $('rpclose').onclick = finish;
   box.classList.add('open');
-  fetch('/api/report', { cache: 'no-store' }).then(res => { if (!res.ok) throw 0; return res.json(); }).then(r => {
+  fetch('/api/report' + (folder === null ? '' : '?folder=' + encodeURIComponent(folder)), { cache: 'no-store' }).then(res => { if (!res.ok) throw 0; return res.json(); }).then(r => {
     if (closeReport === finish) body.innerHTML = reportHtml(r);
   }).catch(() => { if (closeReport === finish) body.textContent = "Couldn't load the report"; });
 }
@@ -385,7 +386,8 @@ $('selmove').onclick = () => {
   const items = [...picked];
   if (!items.length) return;
   pickFolder('Move ' + plural(items.length), 'Move here', '', async dest => {
+    const g = gen;
     const r = await batch('move', items, { dest });
-    if (finishBatch(r, n => `Moved ${plural(n)}`)) closeMv();
+    if (finishBatch(r, n => `Moved ${plural(n)}`) && g === gen) closeMv();
   });
 };
